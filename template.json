@@ -6,6 +6,6 @@
   "cli": "serial-port",
   "language": "cpp",
   "feature": "Asynchronous multiplexed binary serial communication using standalone Asio",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "feature_class": "SerialPort"
 }
