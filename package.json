@@ -1,6 +1,6 @@
 {
   "name": "SerialPort",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Asynchronous multiplexed binary serial communication using standalone Asio",
   "license": "MIT",
