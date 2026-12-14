@@ -211,6 +211,7 @@ The interaction follows [Overlay's Actions](https://github.com/miyako/Overlay/ac
 | --- | --- | --- |
 | **CI** | **Run workflow**, choose a reviewed branch; no inputs | Native builds/tests and signed/notarized macOS artifacts; no version commit, tag or release |
 | **Publish** | **Run workflow** on **main**, choose `patch` (default), `minor` or `major` | Automatic version commit, then the same native/signing/package gates, then a prefix-free tag and **prototype prerelease** |
+| **Windows signing canary** | **Run workflow** on **main**; no inputs | Builds the unsigned Windows helper, signs `serial-port.exe` through the central service and verifies the signed artifact; no commit, tag, release or change to distributed artifacts |
 
 These workflow changes become available in the Actions UI after merging to the
 default branch. Publication is a separate, deliberate action: a push, PR or CI
@@ -347,10 +348,25 @@ and repeats real compiled-host acceptance. Only then is
 final handoff. CI creates no tag, Release or merge; only a separate successful
 Publish dispatch creates its accepted tag and prototype prerelease.
 
-**Windows is separate:** the Windows helper still has no configured Authenticode
-signing setup; Apple credentials/notarization do not sign PE files or establish
-SmartScreen reputation. Do not treat this macOS artifact as a Windows-signed
-distribution. A suitable existing Windows certificate or Artifact Signing
+**Windows is separate:** Apple credentials/notarization do not sign PE files
+or establish SmartScreen reputation. Released Windows helpers therefore remain
+unsigned; do not treat a macOS-signed artifact as a Windows-signed
+distribution. A dedicated **Windows signing canary** workflow
+(`Actions → Windows signing canary → Run workflow` on `main`) separately
+validates Authenticode signing of `serial-port.exe` through the centrally
+reviewed [miyako/4d-windows-signing](https://github.com/miyako/4d-windows-signing)
+service: it builds the unsigned helper with the regular native build script on
+`windows-2022`, calls the pinned reusable signing workflow with `id-token:
+write` only, then re-verifies the returned artifact layout, evidence bindings
+and signature/timestamp hashes. It signs nothing on push/PR events and does not
+alter releases; the released ZIP keeps its unsigned helper until a separately
+approved release integration lands. The service also requires an explicit
+SerialPort entry in its central `policy/signing-policy.json` allowlist
+(repository `miyako/SerialPort`, repository ID `1446791660`, owner ID
+`1725068`, caller workflow
+`miyako/SerialPort/.github/workflows/windows-signing.yml@refs/heads/main`,
+event `workflow_dispatch`, file `serial-port.exe`); without it the sign job
+fails closed. A suitable existing Windows certificate or Artifact Signing
 service arrangement must be approved and configured separately.
 
 Actual Developer ID/notary execution remains `not_run` until credentials are
