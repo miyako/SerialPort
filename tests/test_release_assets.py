@@ -17,7 +17,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import release_assets as assets
-from build_provenance import record
+from build_provenance import record, record_signed
+import verify_signed_windows_artifact as windows_signing
 from package_component import write_zip
 from test_host_runner import valid_status
 
@@ -91,6 +92,19 @@ class ReleaseAssetsTests(unittest.TestCase):
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"synthetic native " + target.encode())
             self.native[target] = record(self.root, target, executable, True, {"fixture": True})
+        windows_exe = self.root / "build/windows-x64" / (self.config["cli"] + ".exe")
+        original_windows = self.native["windows-x64"]["binary_sha256"]
+        windows_exe.write_bytes(b"synthetic Authenticode-signed native windows-x64")
+        self.windows_evidence = windows_exe.with_name(windows_exe.name + ".signing-evidence.json")
+        self.windows_evidence.write_text(json.dumps({
+            "schema_version": 1,
+            "source": {"service_workflow_ref": windows_signing.CENTRAL_WORKFLOW,
+                       "policy_ref": windows_signing.CENTRAL_POLICY, "policy_sha": "b" * 40},
+            "files": [{"path": windows_exe.name, "original_sha256": original_windows,
+                       "signed_sha256": hashed(windows_exe.read_bytes()),
+                       "signature": {"valid": True, "timestamped": True,
+                                     "subject": windows_signing.PUBLISHER_SUBJECT}}]}))
+        self.native["windows-x64"] = record_signed(self.root, "windows-x64", windows_exe, self.windows_evidence)
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.archive = self.dist / (self.name + ".zip")
@@ -107,6 +121,8 @@ class ReleaseAssetsTests(unittest.TestCase):
             "Libraries/lib4d-arm64.dylib": (b"\xcf\xfa\xed\xfe" + b"synthetic signed library", 0o755),
             "Resources/bin/Windows/" + self.config["cli"] + ".exe": (
                 (self.root / "build/windows-x64" / (self.config["cli"] + ".exe")).read_bytes(), 0o755),
+            "Resources/bin/Windows/" + self.config["cli"] + ".exe.signing-evidence.json": (
+                self.windows_evidence.read_bytes(), 0o644),
             "Resources/en.lproj/syntaxEN.json": (json.dumps({
                 "cs." + self.config["namespace"]: {feature: {"new()": {}}},
                 feature: {"version()": {}}}).encode(), 0o644),
@@ -141,7 +157,9 @@ class ReleaseAssetsTests(unittest.TestCase):
             "dmg_tree_sha256": "f" * 64,
         }
         self.report["steps"]["windows_authenticode"] = {
-            "status": "not_run", "reason": "Windows Authenticode not implemented or provisioned"}
+            "status": "passed", "signed_sha256": self.native["windows-x64"]["binary_sha256"],
+            "original_sha256": original_windows, "publisher": windows_signing.PUBLISHER_SUBJECT,
+            "policy_sha": "b" * 40, "evidence_sha256": hashed(self.windows_evidence.read_bytes())}
         self.save()
 
     def git(self, *arguments):
@@ -291,12 +309,14 @@ class ReleaseAssetsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unvalidated"):
             self.verify()
 
-    def test_windows_unsigned_disclosure_cannot_be_removed_or_upgraded(self):
+    def test_windows_authenticode_evidence_is_mandatory_and_bound(self):
         original = copy.deepcopy(self.report["steps"]["windows_authenticode"])
-        for value in (None, {"status": "passed"}, {"status": "not_run"}, {"status": "not_run", "reason": ""}):
+        for value in (None, {"status": "passed"}, {"status": "not_run", "reason": "unsigned"},
+                      dict(original, signed_sha256="0" * 64), dict(original, evidence_sha256="0" * 64),
+                      dict(original, original_sha256="0" * 64), dict(original, publisher="")):
             self.report["steps"]["windows_authenticode"] = value
             self.save()
-            with self.assertRaisesRegex(ValueError, "Windows Authenticode"):
+            with self.assertRaisesRegex(ValueError, "Windows"):
                 self.verify()
         self.report["steps"]["windows_authenticode"] = original
 
@@ -407,7 +427,7 @@ class ReleaseAssetsTests(unittest.TestCase):
         self.assertIn("--latest=false", command)
         self.assertEqual(command[4:7], [str(self.archive), str(self.dmg), str(self.evidence)])
         self.assertIn("hardware", command[-1])
-        self.assertIn("unsigned", command[-1])
+        self.assertIn("Authenticode-signed", command[-1])
 
     def test_bad_assets_or_wrong_manual_branch_never_create_tags_or_releases(self):
         with patch.object(assets, "create_release_tag") as tag, patch.object(

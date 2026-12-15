@@ -13,6 +13,13 @@ on:
         description: Publish uses mandatory signed-package acceptance instead of optional unsigned acceptance
         type: boolean
         default: false
+    outputs:
+      windows-unsigned-artifact-id:
+        description: upload-artifact ID of the raw unsigned Windows executable
+        value: ${{ jobs.native.outputs.windows-unsigned-artifact-id }}
+      windows-unsigned-artifact-digest:
+        description: upload-artifact SHA-256 digest of the raw unsigned Windows executable
+        value: ${{ jobs.native.outputs.windows-unsigned-artifact-digest }}
 
 permissions:
   contents: read
@@ -69,6 +76,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.configuration.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    outputs:
+      windows-unsigned-artifact-id: ${{ steps.unsigned-windows.outputs.artifact-id }}
+      windows-unsigned-artifact-digest: ${{ steps.unsigned-windows.outputs.artifact-digest }}
     env:
       TEST_CLI_LANGUAGE: ${{ matrix.language }}
       CLI_TARGET: ${{ matrix.target }}
@@ -105,6 +115,30 @@ jobs:
             !build/${{ matrix.target }}/cmake/**
           if-no-files-found: error
           retention-days: 7
+      - name: Upload raw unsigned Windows executable for central signing
+        id: unsigned-windows
+        if: matrix.target == 'windows-x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/windows-x64/serial-port.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  sign_windows:
+    name: Sign Windows executable through the central service
+    needs: [configuration, native]
+    # Only Publish's manual main run is allowlisted by the central signing policy.
+    if: github.event_name == 'workflow_dispatch' && inputs.release_call
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.native.outputs.windows-unsigned-artifact-id }}
+      unsigned-artifact-digest: ${{ needs.native.outputs.windows-unsigned-artifact-digest }}
 
   assembly:
     needs: [configuration, native]
@@ -172,8 +206,13 @@ jobs:
           retention-days: 14
 
   signed_macos:
-    needs: [signing_preflight, configuration, native, assembly]
-    if: github.event_name == 'workflow_dispatch'
+    needs: [signing_preflight, configuration, native, assembly, sign_windows]
+    # Manual CI packages the unsigned Windows build; Publish requires the central signature.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch'
+      && needs.signing_preflight.result == 'success' && needs.native.result == 'success'
+      && needs.assembly.result == 'success'
+      && (needs.sign_windows.result == 'success' || (!inputs.release_call && needs.sign_windows.result == 'skipped'))
     environment: macos-signing
     runs-on: macos-15
     timeout-minutes: 60
@@ -196,6 +235,33 @@ jobs:
         with:
           name: cli-windows-x64
           path: build/windows-x64
+      - name: Download the centrally signed Windows artifact
+        if: inputs.release_call
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.sign_windows.outputs.signed-artifact-id }}
+          path: build/windows-signed
+          merge-multiple: true
+      - name: Verify and stage the centrally signed Windows executable
+        if: inputs.release_call
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_ARTIFACT_ID: ${{ needs.sign_windows.outputs.signed-artifact-id }}
+          SIGNED_ARTIFACT_DIGEST: ${{ needs.sign_windows.outputs.signed-artifact-digest }}
+          UNSIGNED_ARTIFACT_ID: ${{ needs.native.outputs.windows-unsigned-artifact-id }}
+          UNSIGNED_ARTIFACT_DIGEST: ${{ needs.native.outputs.windows-unsigned-artifact-digest }}
+        run: python scripts/stage_signed_windows.py --work build/windows-signed
+      - name: Upload the staged signed Windows build for Publish
+        if: inputs.release_call
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-windows-x64-signed
+          path: |
+            build/windows-x64/serial-port.exe
+            build/windows-x64/serial-port.exe.signing-evidence.json
+            build/windows-x64/build-manifest.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Download the pinned free compiler for mandatory signed-package host tests
         env:
           TOOL4D_URL: ${{ vars.TOOL4D_URL }}
@@ -209,7 +275,8 @@ jobs:
           NOTARYTOOL_APPLE_ID: ${{ secrets.NOTARYTOOL_APPLE_ID }}
           NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
           NOTARYTOOL_PASSWORD: ${{ secrets.NOTARYTOOL_PASSWORD }}
-        run: python scripts/sign_component.py build --root . --repository "$GITHUB_REPOSITORY" --tool4d .tools/tool4d.app/Contents/MacOS/tool4d
+          WINDOWS_SIGNING: ${{ inputs.release_call && '--require-windows-signing' || '' }}
+        run: python scripts/sign_component.py build --root . --repository "$GITHUB_REPOSITORY" --tool4d .tools/tool4d.app/Contents/MacOS/tool4d $WINDOWS_SIGNING
       - name: Upload the validated candidate for an actual download round trip
         uses: actions/upload-artifact@v4
         with:
@@ -228,7 +295,8 @@ jobs:
       - name: Verify downloaded signatures, notarization tickets and real compiled-host loading
         env:
           NOTARYTOOL_TEAM_ID: ${{ secrets.NOTARYTOOL_TEAM_ID }}
-        run: python scripts/sign_component.py verify --root . --archive build/downloaded-signed/SerialPort.zip --evidence build/downloaded-signed/SerialPort.signing.json --tool4d .tools/tool4d.app/Contents/MacOS/tool4d
+          WINDOWS_SIGNING: ${{ inputs.release_call && '--require-windows-signing' || '' }}
+        run: python scripts/sign_component.py verify --root . --archive build/downloaded-signed/SerialPort.zip --evidence build/downloaded-signed/SerialPort.signing.json --tool4d .tools/tool4d.app/Contents/MacOS/tool4d $WINDOWS_SIGNING
       - name: Delete isolated signing credentials even after failure or cancellation
         if: always()
         run: python scripts/sign_component.py cleanup --root .

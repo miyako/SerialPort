@@ -72,6 +72,11 @@ jobs:
 
   accepted:
     needs: gate
+    # The nested sign_windows job needs OIDC for the central signing service.
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
     uses: ./.github/workflows/ci.yml
     with:
       source_sha: ${{ needs.gate.outputs.source_sha }}
@@ -100,7 +105,7 @@ jobs:
           path: build/macos-arm64
       - uses: actions/download-artifact@v4
         with:
-          name: cli-windows-x64
+          name: cli-windows-x64-signed
           path: build/windows-x64
       - uses: actions/download-artifact@v4
         with:

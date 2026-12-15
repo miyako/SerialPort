@@ -699,13 +699,64 @@ def unchanged_archive(archive, artifact):
 def finish(report, output):
     report.update(result="partial", finished=True, release_ready=False,
                   phase="finished", finished_at=datetime.now(timezone.utc).isoformat())
-    report["steps"]["windows_authenticode"] = {
-        "status": "not_run", "reason": "Windows Authenticode not implemented or provisioned"}
     save_report(output, report)
     return report
 
 
-def build_signed(root, repository, tool4d):
+UNSIGNED_WINDOWS_REASON = ("unsigned Windows build; Authenticode is applied only by Publish "
+                           "through the central signing service")
+
+
+def windows_authenticode(windows, cli):
+    """Describe the packaged Windows helper's central Authenticode evidence.
+
+    package_component.validate_resources already requires adjacent evidence for a
+    certificate-bearing PE and rejects evidence beside an unsigned PE; this binds
+    the evidence to the exact packaged bytes and records it without claiming
+    anything about native Windows 4D loading.
+    """
+    evidence = windows.with_name(windows.name + ".signing-evidence.json")
+    if not evidence.exists() and not evidence.is_symlink():
+        return {"status": "not_run", "reason": UNSIGNED_WINDOWS_REASON}
+    if evidence.is_symlink() or not evidence.is_file():
+        raise SigningError("Windows signature evidence must be a regular file")
+    try:
+        data = json.loads(evidence.read_text(encoding="utf-8"))
+        source, item = data["source"], data["files"][0]
+        signature = item["signature"]
+        valid = (data.get("schema_version") == 1 and len(data["files"]) == 1
+                 and item.get("path") == cli + ".exe"
+                 and item.get("signed_sha256") == sha256(windows)
+                 and re.fullmatch(r"[a-f0-9]{64}", str(item.get("original_sha256", "")))
+                 and item["original_sha256"] != item["signed_sha256"]
+                 and signature.get("valid") is True and signature.get("timestamped") is True
+                 and isinstance(signature.get("subject"), str) and signature["subject"]
+                 and re.fullmatch(r"[a-f0-9]{40}", str(source.get("policy_sha", ""))))
+    except Exception:
+        valid = False
+    if not valid:
+        raise SigningError("Windows signature evidence does not bind the packaged executable")
+    return {"status": "passed", "signed_sha256": item["signed_sha256"],
+            "original_sha256": item["original_sha256"], "publisher": signature["subject"],
+            "policy_sha": source["policy_sha"], "evidence_sha256": sha256(evidence)}
+
+
+def checked_windows_step(step_report, windows_hash, require_signed):
+    if not isinstance(step_report, dict):
+        raise SigningError("unexpected Windows signing claim")
+    if step_report.get("status") == "not_run":
+        if require_signed or not isinstance(step_report.get("reason"), str) or not step_report["reason"].strip():
+            raise SigningError("Windows Authenticode signing is required" if require_signed
+                               else "unexpected Windows signing claim")
+        return None
+    if (step_report.get("status") != "passed" or step_report.get("signed_sha256") != windows_hash
+            or not re.fullmatch(r"[a-f0-9]{64}", str(step_report.get("evidence_sha256", "")))
+            or not isinstance(step_report.get("publisher"), str) or not step_report["publisher"]):
+        raise SigningError("unexpected Windows signing claim")
+    return step_report["evidence_sha256"]
+
+
+def build_signed(root, repository, tool4d, require_windows_signing=False):
     root = safe_path(root)
     config = load_config(root, initialized=True, repository=repository)
     output = (safe_path(root / "build/signing-status.json"),
@@ -720,6 +771,10 @@ def build_signed(root, repository, tool4d):
         step(report, output, "assembly", lambda: assemble(root))
         helper, windows = validate_resources(component, config["cli"])
         windows_hash = sha256(windows)
+        report["phase"] = "windows_authenticode"
+        report["steps"]["windows_authenticode"] = windows_authenticode(windows, config["cli"])
+        checked_windows_step(report["steps"]["windows_authenticode"], windows_hash, require_windows_signing)
+        save_report(output, report)
         report["phase"] = "keychain_setup"
         with keychain(root, secrets) as (chain, profile, identity):
             signed = step(report, output, "sign_cli",
@@ -762,6 +817,11 @@ def build_signed(root, repository, tool4d):
                 if sha256(windows) != windows_hash or sha256(
                         unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe")) != windows_hash:
                     raise SigningError("Windows helper changed during macOS signing")
+                evidence_hash = report["steps"]["windows_authenticode"].get("evidence_sha256")
+                packaged = unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe.signing-evidence.json")
+                if (evidence_hash is not None) != packaged.is_file() or (
+                        evidence_hash is not None and sha256(packaged) != evidence_hash):
+                    raise SigningError("Windows signature evidence changed during macOS signing")
                 report["windows_sha256"] = windows_hash
                 unchanged_archive(archive, report["artifact"])
             step(report, output, "final_integrity", final_integrity)
@@ -799,7 +859,7 @@ def build_signed(root, repository, tool4d):
         raise SigningError("signed build failed; see signing evidence phase statuses") from None
 
 
-def verify_download(root, archive, evidence, tool4d, dmg=None):
+def verify_download(root, archive, evidence, tool4d, dmg=None, require_windows_signing=False):
     root, archive, evidence = (safe_path(path) for path in (root, archive, evidence))
     config = load_config(root, initialized=True)
     try:
@@ -818,8 +878,9 @@ def verify_download(root, archive, evidence, tool4d, dmg=None):
                  "dmg_create", "dmg_sign", "dmg_notarization", "dmg_staple", "dmg_verify", "dmg_host", "dmg_integrity"):
         if report.get("steps", {}).get(name, {}).get("status") != "passed":
             raise SigningError("required signed build phase is not passed")
-    if report.get("steps", {}).get("windows_authenticode", {}).get("status") != "not_run":
-        raise SigningError("unexpected Windows signing claim")
+    windows_evidence_hash = checked_windows_step(
+        report.get("steps", {}).get("windows_authenticode"), report.get("windows_sha256"),
+        require_windows_signing)
     host_status(report.get("source_host"), False)
     host_status(report.get("compiled_host"), True)
     host_status(report.get("dmg_host"), True)
@@ -855,6 +916,10 @@ def verify_download(root, archive, evidence, tool4d, dmg=None):
         windows = unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe")
         if sha256(windows) != report.get("windows_sha256"):
             raise SigningError("Windows helper hash mismatch")
+        packaged = windows.with_name(windows.name + ".signing-evidence.json")
+        if (windows_evidence_hash is not None) != packaged.is_file() or (
+                windows_evidence_hash is not None and sha256(packaged) != windows_evidence_hash):
+            raise SigningError("Windows signature evidence mismatch")
         report["downloaded_package_host"] = step(report, output, "downloaded_package_host",
                                                  lambda: host_check(root, tool4d, unpacked))
         step(report, output, "downloaded_dmg_verify",
@@ -929,6 +994,9 @@ def main(argv=None):
         command.add_argument("--root", type=Path, default=ROOT)
         command.add_argument("--tool4d", type=Path, required=True)
     build.add_argument("--repository", required=True)
+    for command in (build, verify):
+        command.add_argument("--require-windows-signing", action="store_true",
+                             help="fail unless the Windows helper carries central Authenticode evidence")
     verify.add_argument("--archive", type=Path, required=True)
     verify.add_argument("--evidence", type=Path, required=True)
     verify.add_argument("--dmg", type=Path, help="downloaded DMG; defaults to archive's adjacent .dmg")
@@ -958,10 +1026,11 @@ def main(argv=None):
             save_report(diagnostic, report)
             print("signing preflight passed")
         elif args.command == "build":
-            build_signed(args.root, args.repository, args.tool4d)
+            build_signed(args.root, args.repository, args.tool4d, args.require_windows_signing)
             print("signed ZIP and stapled DMG verified; release_ready=false; see dist signing evidence")
         else:
-            verify_download(args.root, args.archive, args.evidence, args.tool4d, args.dmg)
+            verify_download(args.root, args.archive, args.evidence, args.tool4d, args.dmg,
+                            args.require_windows_signing)
             print("downloaded ZIP and stapled DMG verified; release_ready=false")
     except SigningError as error:
         record_cli_failure(diagnostic)

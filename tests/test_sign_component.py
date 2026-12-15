@@ -896,3 +896,42 @@ class SigningTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsAuthenticodeEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.windows = Path(self.temp.name) / "serial-port.exe"
+        self.windows.write_bytes(b"signed pe")
+        self.evidence = self.windows.with_name("serial-port.exe.signing-evidence.json")
+
+    def write(self, **changes):
+        item = {"path": "serial-port.exe", "original_sha256": "1" * 64,
+                "signed_sha256": signing.sha256(self.windows),
+                "signature": {"valid": True, "timestamped": True, "subject": "CN=Publisher"}}
+        item.update(changes)
+        self.evidence.write_text(json.dumps({"schema_version": 1, "source": {"policy_sha": "b" * 40},
+                                             "files": [item]}))
+
+    def test_unsigned_helper_is_disclosed_and_cannot_satisfy_requirement(self):
+        result = signing.windows_authenticode(self.windows, "serial-port")
+        self.assertEqual(result["status"], "not_run")
+        self.assertIsNone(signing.checked_windows_step(result, signing.sha256(self.windows), False))
+        with self.assertRaisesRegex(signing.SigningError, "required"):
+            signing.checked_windows_step(result, signing.sha256(self.windows), True)
+
+    def test_evidence_must_bind_the_exact_packaged_bytes(self):
+        self.write()
+        result = signing.windows_authenticode(self.windows, "serial-port")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(signing.checked_windows_step(result, signing.sha256(self.windows), True),
+                         signing.sha256(self.evidence))
+        with self.assertRaises(signing.SigningError):
+            signing.checked_windows_step(result, "0" * 64, True)
+        for change in ({"signed_sha256": "0" * 64}, {"path": "other.exe"},
+                       {"original_sha256": signing.sha256(self.windows)},
+                       {"signature": {"valid": True, "timestamped": False, "subject": "CN=Publisher"}}):
+            self.write(**change)
+            with self.assertRaises(signing.SigningError):
+                signing.windows_authenticode(self.windows, "serial-port")

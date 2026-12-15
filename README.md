@@ -209,8 +209,8 @@ The interaction follows [Overlay's Actions](https://github.com/miyako/Overlay/ac
 
 | Action | Manual interaction | Result |
 | --- | --- | --- |
-| **CI** | **Run workflow**, choose a reviewed branch; no inputs | Native builds/tests and signed/notarized macOS artifacts; no version commit, tag or release |
-| **Publish** | **Run workflow** on **main**, choose `patch` (default), `minor` or `major` | Automatic version commit, then the same native/signing/package gates, then a prefix-free tag and **prototype prerelease** |
+| **CI** | **Run workflow**, choose a reviewed branch; no inputs | Native builds/tests and signed/notarized macOS artifacts (Windows helper unsigned); no version commit, tag or release |
+| **Publish** | **Run workflow** on **main**, choose `patch` (default), `minor` or `major` | Automatic version commit, then the same native/signing/package gates plus central Windows Authenticode signing, then a prefix-free tag and **prototype prerelease** |
 | **Windows signing canary** | **Run workflow** on **main**; no inputs | Builds the unsigned Windows helper, signs `serial-port.exe` through the central service and verifies the signed artifact; no commit, tag, release or change to distributed artifacts |
 
 These workflow changes become available in the Actions UI after merging to the
@@ -231,8 +231,8 @@ collisions before atomic tag creation and `--verify-tag` publication.
 
 There is **no unsigned Publish fallback**. All GitHub releases remain
 **prereleases**, never automatically “Latest”: numeric version tags do not claim
-stable hardware acceptance. Evidence remains `release_ready:false`; Windows
-Authenticode, native Intel/Windows 4D, physical devices, published-download
+stable hardware acceptance. Evidence remains `release_ready:false`; native
+Intel/Windows 4D, physical devices, published-download
 installation and per-device text decoding are not established by this flow.
 
 ## Unsigned development artifacts (push/PR)
@@ -348,26 +348,30 @@ and repeats real compiled-host acceptance. Only then is
 final handoff. CI creates no tag, Release or merge; only a separate successful
 Publish dispatch creates its accepted tag and prototype prerelease.
 
-**Windows is separate:** Apple credentials/notarization do not sign PE files
-or establish SmartScreen reputation. Released Windows helpers therefore remain
-unsigned; do not treat a macOS-signed artifact as a Windows-signed
-distribution. A dedicated **Windows signing canary** workflow
-(`Actions → Windows signing canary → Run workflow` on `main`) separately
-validates Authenticode signing of `serial-port.exe` through the centrally
+**Windows Authenticode in Publish:** Apple credentials/notarization do not sign
+PE files, so the Windows helper is signed separately through the centrally
 reviewed [miyako/4d-windows-signing](https://github.com/miyako/4d-windows-signing)
-service: it builds the unsigned helper with the regular native build script on
-`windows-2022`, calls the pinned reusable signing workflow with `id-token:
-write` only, then re-verifies the returned artifact layout, evidence bindings
-and signature/timestamp hashes. It signs nothing on push/PR events and does not
-alter releases; the released ZIP keeps its unsigned helper until a separately
-approved release integration lands. The service also requires an explicit
-SerialPort entry in its central `policy/signing-policy.json` allowlist
-(repository `miyako/SerialPort`, repository ID `1446791660`, owner ID
-`1725068`, caller workflow
-`miyako/SerialPort/.github/workflows/windows-signing.yml@refs/heads/main`,
-event `workflow_dispatch`, file `serial-port.exe`); without it the sign job
-fails closed. A suitable existing Windows certificate or Artifact Signing
-service arrangement must be approved and configured separately.
+service (Azure Trusted Signing, OIDC-validated callers, service workflow pinned
+by exact commit SHA). During **Publish** only, CI's native Windows leg uploads
+the raw unsigned `serial-port.exe`; the `sign_windows` job calls the pinned
+reusable workflow; `signed_macos` then runs
+`scripts/stage_signed_windows.py`, which re-verifies run/artifact metadata,
+artifact layout, publisher subject, profile EKU, timestamp roots and the
+original/signed SHA-256 binding before replacing the staged executable and
+rebinding its build manifest. The component ships `serial-port.exe` with
+`serial-port.exe.signing-evidence.json` in `Resources/bin/Windows/`; packaging
+refuses a certificate-bearing PE without evidence (and evidence beside an
+unsigned PE), `sign_component.py --require-windows-signing` records a passed
+`windows_authenticode` step bound to the packaged bytes, and the final
+`release_assets.py` gate refuses a release without it. Manual **CI** dispatch
+and push/PR runs are not allowlisted callers, so they keep an unsigned Windows
+helper and disclose `windows_authenticode` as `not_run`. The central
+`policy/signing-policy.json` entry allows
+`miyako/SerialPort/.github/workflows/windows-signing.yml@refs/heads/main` (the
+non-publishing **Windows signing canary**) and
+`miyako/SerialPort/.github/workflows/publish.yml@refs/heads/main`, event
+`workflow_dispatch` on main, file `serial-port.exe`. Windows signing evidence
+says nothing about native Windows 4D loading, which remains unverified.
 
 Actual Developer ID/notary execution remains `not_run` until credentials are
 provisioned and the signed workflow passes. Even then, clean-machine,

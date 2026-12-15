@@ -17,10 +17,11 @@ SECRETS = (
 
 class SigningWorkflowTests(unittest.TestCase):
     def test_only_manual_signing_jobs_receive_secrets(self):
-        manual_gate = "if: github.event_name == 'workflow_dispatch'"
+        manual_gates = ("if: github.event_name == 'workflow_dispatch'",
+                        "!cancelled() && github.event_name == 'workflow_dispatch'")
         for name, body in JOBS.items():
             if name in ("signing_preflight", "signed_macos"):
-                self.assertIn(manual_gate, body)
+                self.assertTrue(any(gate in body for gate in manual_gates), name)
                 self.assertIn("environment: macos-signing", body)
                 for secret in SECRETS:
                     self.assertIn("${{ secrets." + secret + " }}", body)
@@ -41,7 +42,11 @@ class SigningWorkflowTests(unittest.TestCase):
 
     def test_signed_job_requires_all_native_and_baseline_gates(self):
         signed = JOBS["signed_macos"]
-        self.assertIn("needs: [signing_preflight, configuration, native, assembly]", signed)
+        self.assertIn("needs: [signing_preflight, configuration, native, assembly, sign_windows]", signed)
+        for gate in ("needs.signing_preflight.result == 'success'", "needs.native.result == 'success'",
+                     "needs.assembly.result == 'success'", "needs.sign_windows.result == 'success'",
+                     "!inputs.release_call && needs.sign_windows.result == 'skipped'"):
+            self.assertIn(gate, signed)
         for target in ("macos-x64", "macos-arm64", "windows-x64"):
             self.assertIn("name: cli-" + target, signed)
             self.assertIn("path: build/" + target, signed)

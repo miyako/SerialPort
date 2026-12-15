@@ -46,7 +46,8 @@ NOTES = (
     "Adjacent signing evidence binds hashes, revision, native CLI manifests and host reports. "
     "Physical serial hardware and native Windows/Intel 4D remain unverified; "
     "per-device streaming text decoding is not implemented and callbacks are byte chunks, not messages. "
-    "Windows Authenticode is not implemented and the Windows executable is unsigned. "
+    "The Windows executable is Authenticode-signed and timestamped through the central "
+    "miyako/4d-windows-signing service; its signing evidence ships beside it in Resources/bin/Windows. "
     "Ubuntu publication validation does not rerun macOS cryptographic or 4D runtime checks."
 )
 
@@ -207,6 +208,11 @@ def validate_zip(archive, config, report, windows_hash):
             or hashlib.sha256(outer[windows][0]).hexdigest() != windows_hash
             or report.get("windows_sha256") != windows_hash):
         raise ValueError("packaged native helpers differ from accepted provenance")
+    evidence_name = windows + ".signing-evidence.json"
+    evidence_hash = report.get("steps", {}).get("windows_authenticode", {}).get("evidence_sha256")
+    if (evidence_name not in outer
+            or hashlib.sha256(outer[evidence_name][0]).hexdigest() != evidence_hash):
+        raise ValueError("packaged Windows signature evidence differs from accepted provenance")
     actual = {name: data for name, (data, _) in outer.items() if not name.endswith("/") and data[:4] in MACHO}
     inventory = report.get("signed_files")
     if not isinstance(inventory, list) or not inventory:
@@ -262,9 +268,13 @@ def verify_assets(root, repository, tag, revision):
         if not isinstance(steps.get(phase), dict) or steps[phase].get("status") != "passed":
             raise ValueError("required signing/download phase did not pass: " + phase)
     windows = steps.get("windows_authenticode")
-    if (not isinstance(windows, dict) or windows.get("status") != "not_run"
-            or not isinstance(windows.get("reason"), str) or not windows["reason"].strip()):
-        raise ValueError("Windows Authenticode must be explicitly disclosed as not_run")
+    if (not isinstance(windows, dict) or windows.get("status") != "passed"
+            or windows.get("signed_sha256") != report.get("windows_sha256")
+            or not isinstance(windows.get("publisher"), str) or not windows["publisher"].strip()):
+        raise ValueError("Windows Authenticode signing evidence must have passed for the packaged executable")
+    digest(windows.get("signed_sha256"), "Windows Authenticode signed executable")
+    digest(windows.get("original_sha256"), "Windows Authenticode original executable")
+    digest(windows.get("evidence_sha256"), "Windows Authenticode evidence")
     if any(not isinstance(value, dict) or value.get("status") not in {"passed", "not_run"}
            for value in steps.values()):
         raise ValueError("signing evidence contains a failed or invalid phase")
@@ -297,6 +307,12 @@ def verify_assets(root, repository, tag, revision):
         if manifest != recorded or manifest.get("execution") != "passed":
             raise ValueError("native CLI execution must have passed: " + target)
         native[target] = manifest
+    signed_windows = native["windows-x64"].get("signing")
+    if (not isinstance(signed_windows, dict)
+            or signed_windows.get("original_binary_sha256") != windows.get("original_sha256")
+            or signed_windows.get("signature_evidence_sha256") != windows.get("evidence_sha256")
+            or native["windows-x64"].get("binary_sha256") != windows.get("signed_sha256")):
+        raise ValueError("Windows build manifest does not bind the accepted Authenticode evidence")
     artifact(paths[0], report.get("artifact"))
     artifact(paths[1], report.get("dmg_artifact"))
     receipt(report.get("notarization"), report["artifact"]["sha256"])
