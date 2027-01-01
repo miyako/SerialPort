@@ -606,9 +606,14 @@ def mounted_dmg(root, dmg, name):
             mountpoint.rmdir()
 
 
+def resources_root(component):
+    return component / "Contents" if (component / "Contents").is_dir() else component
+
+
 def check_inventory(component, cli, inventory, team):
-    files = expected_files(component, cli)
-    actual = {path.relative_to(component).as_posix(): path for path in files}
+    resource_root = resources_root(component)
+    files = expected_files(resource_root, cli)
+    actual = {path.relative_to(resource_root).as_posix(): path for path in files}
     if (not isinstance(inventory, list) or not inventory
             or any(not isinstance(item, dict) for item in inventory)):
         raise SigningError("invalid signed file inventory")
@@ -814,11 +819,12 @@ def build_signed(root, repository, tool4d, require_windows_signing=False):
             report["compiled_host"] = step(report, output, "compiled_host",
                                           lambda: host_check(root, tool4d, unpacked))
             def final_integrity():
+                packed_root = resources_root(unpacked)
                 if sha256(windows) != windows_hash or sha256(
-                        unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe")) != windows_hash:
+                        packed_root / "Resources/bin/Windows" / (config["cli"] + ".exe")) != windows_hash:
                     raise SigningError("Windows helper changed during macOS signing")
                 evidence_hash = report["steps"]["windows_authenticode"].get("evidence_sha256")
-                packaged = unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe.signing-evidence.json")
+                packaged = packed_root / "Resources/bin/Windows" / (config["cli"] + ".exe.signing-evidence.json")
                 if (evidence_hash is not None) != packaged.is_file() or (
                         evidence_hash is not None and sha256(packaged) != evidence_hash):
                     raise SigningError("Windows signature evidence changed during macOS signing")
@@ -913,7 +919,7 @@ def verify_download(root, archive, evidence, tool4d, dmg=None, require_windows_s
         step(report, output, "downloaded_package_signatures", lambda: check_inventory(
             unpacked, config["cli"], report.get("signed_files"), secrets["NOTARYTOOL_TEAM_ID"]))
         report["phase"] = "download_windows_integrity"
-        windows = unpacked / "Resources/bin/Windows" / (config["cli"] + ".exe")
+        windows = resources_root(unpacked) / "Resources/bin/Windows" / (config["cli"] + ".exe")
         if sha256(windows) != report.get("windows_sha256"):
             raise SigningError("Windows helper hash mismatch")
         packaged = windows.with_name(windows.name + ".signing-evidence.json")

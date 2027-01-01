@@ -182,8 +182,9 @@ class ReleaseAssetsTests(unittest.TestCase):
     def pack(self):
         packed = io.BytesIO()
         write_zip(packed, [(name, data, mode) for name, (data, mode) in self.inner.items()])
-        entries = [(self.name + ".4dbase/" + self.name + ".4DZ", packed.getvalue(), 0o644)]
-        entries += [(self.name + ".4dbase/" + name, data, mode)
+        entries = [(self.name + ".4dbase/Contents/" + self.name + ".4DZ", packed.getvalue(), 0o644),
+                   (self.name + ".4dbase/Contents/Info.plist", b"plist", 0o644)]
+        entries += [(self.name + ".4dbase/Contents/" + name, data, mode)
                     for name, (data, mode) in self.outer.items()]
         write_zip(self.archive, entries)
 

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import plistlib
 
 from ci_config import ROOT, load_config
 from initialize import github_repository
@@ -88,6 +89,18 @@ def plan(root, version, repository=None):
         value["version"] = version
         if version != old:
             save(relative, before, json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+    info_path = root / "Info.plist"
+    if info_path.exists():
+        before_info = info_path.read_text(encoding="utf-8")
+        info = plistlib.loads(before_info.encode("utf-8"))
+        if (info.get("CFBundleShortVersionString") != old
+                or info.get("CFBundleVersion") != old):
+            raise ValueError("inconsistent component version in Info.plist")
+        info["CFBundleShortVersionString"] = version
+        info["CFBundleVersion"] = version
+        save("Info.plist", before_info,
+             plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=False).decode("utf-8"))
 
     literal("cli/main.cpp", r'\{\s*"version"\s*,\s*"(?P<version>[^"\r\n]+)"\s*\}', 1)
     literal("README.md", r"^\*\*serial-port\*\*, version \*\*(?P<version>[^*\r\n]+)\*\*", 1)
@@ -172,7 +185,10 @@ def next_version(root, mode, repository=None, *, tags=None):
     if not isinstance(tags, (tuple, list)) or not all(isinstance(tag, str) for tag in tags):
         raise ValueError("tags must be a list of tag names")
     versions = [stable(tag.removeprefix("v")) for tag in tags if re.fullmatch("v?" + STABLE, tag, re.ASCII)]
-    major, minor, patch = max(versions) if versions else stable(config["version"])
+    base = (max([stable(config["version"]), *versions])
+            if (Path(root) / "Info.plist").is_file()
+            else (max(versions) if versions else stable(config["version"])))
+    major, minor, patch = base
     value = {"patch": (major, minor, patch + 1), "minor": (major, minor + 1, 0),
              "major": (major + 1, 0, 0)}[mode]
     if stable(config["version"]) > value:

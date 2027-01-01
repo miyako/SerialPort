@@ -154,19 +154,24 @@ def artifact(path, value):
 
 def validate_zip(archive, config, report, windows_hash):
     entries = zip_entries(archive.read_bytes())
-    prefix = config["repository"] + ".4dbase/"
+    root_prefix = config["repository"] + ".4dbase/"
+    prefix = root_prefix + "Contents/"
     anchor = prefix + config["repository"] + ".4DZ"
     if prefix not in entries or anchor not in entries or not entries[anchor][0]:
         raise ValueError("ZIP is missing its configured component anchor")
     outer = {}
     for name, value in entries.items():
+        if not name.startswith(root_prefix):
+            raise ValueError("ZIP has an unexpected component root")
+        if name == root_prefix:
+            continue
         if not name.startswith(prefix):
             raise ValueError("ZIP has an unexpected component root")
         relative = name[len(prefix):]
         if not relative:
             continue
         if relative != config["repository"] + ".4DZ" and relative.split("/")[0] not in {
-                "Resources", "Documentation", "Libraries"}:
+                "Resources", "Documentation", "Libraries", "Info.plist"}:
             raise ValueError("unexpected outer component payload")
         outer[relative] = value
     inner = zip_entries(entries[anchor][0])
